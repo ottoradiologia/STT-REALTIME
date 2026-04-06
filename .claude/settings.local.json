@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run:*)",
+      "Bash(grep -E \"\\\\.\\(json|yml|yaml|js|ts\\)$\")",
+      "Bash(npm install:*)",
+      "Bash(npm view:*)",
+      "Bash(npx electron-vite:*)",
+      "Bash(node -e \"const e = require\\('electron'\\); console.log\\(typeof e, Object.keys\\(e\\)\\)\")",
+      "Bash(npx electron:*)",
+      "Bash(./node_modules/.bin/electron test-main.js)",
+      "Bash(\"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/node_modules/electron/dist/electron.exe\" \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/test-main.js\")",
+      "Bash(npx electron-builder:*)",
+      "Bash(CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --win --dir)",
+      "Bash(node -e ':*)",
+      "Bash(\"release/win-unpacked/RADFLOW.exe\")",
+      "WebSearch",
+      "Bash(CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --win)",
+      "Bash(ls -lh \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/release/\"*.exe)",
+      "Bash(taskkill /F /IM \"RADFLOW.exe\")",
+      "Bash(rm -rf \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/release/win-unpacked\")",
+      "Bash(taskkill /F /IM \"electron.exe\")",
+      "Bash(rm -rf \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/release\" \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/out\")",
+      "Bash(npx rimraf:*)",
+      "Bash(rm -rf \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/out\" \"c:/CURSOR PROJETOS/STT-REAL/desktop-widget/release\")",
+      "Bash(npx asar:*)",
+      "Bash(tasklist)"
+    ]
+  }
+}
