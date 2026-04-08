@@ -1,0 +1,18 @@
+# Dependencies & env
+node_modules/
+.env
+.env.*
+
+# Build / output
+dist/
+out/
+release/
+server-dist/
+*.tsbuildinfo
+
+# Logs & OS
+*.log
+.DS_Store
+
+# Local IDE / agent
+.claude/settings.local.json
