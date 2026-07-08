@@ -2,7 +2,36 @@ import { app } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 
-export type RecordingMode = "radiologia" | "geral";
+export type RecordingMode = "radiologia" | "geral" | "ia";
+
+// Modelo usado no modo IA: "lite" = rapido/barato, "pro" = melhor qualidade
+export type IaModel = "lite" | "pro";
+
+// Estilo de saida do modo IA (qual prompt o Gemini usa)
+export type IaStyle = "fiel" | "mensagem" | "solicitacao" | "profissional" | "personalizado";
+
+// Idioma do texto final do modo IA ("auto" = mesmo idioma falado)
+export type IaLanguage = "auto" | "pt" | "en" | "es";
+
+const VALID_MODES: RecordingMode[] = ["radiologia", "geral", "ia"];
+const VALID_STYLES: IaStyle[] = ["fiel", "mensagem", "solicitacao", "profissional", "personalizado"];
+const VALID_LANGUAGES: IaLanguage[] = ["auto", "pt", "en", "es"];
+
+function normalizeMode(mode: unknown): RecordingMode {
+  return VALID_MODES.includes(mode as RecordingMode) ? (mode as RecordingMode) : "radiologia";
+}
+
+function normalizeIaModel(model: unknown): IaModel {
+  return model === "pro" ? "pro" : "lite";
+}
+
+function normalizeIaStyle(style: unknown): IaStyle {
+  return VALID_STYLES.includes(style as IaStyle) ? (style as IaStyle) : "fiel";
+}
+
+function normalizeIaLanguage(language: unknown): IaLanguage {
+  return VALID_LANGUAGES.includes(language as IaLanguage) ? (language as IaLanguage) : "auto";
+}
 
 interface Config {
   sonioxApiKey: string;
@@ -12,6 +41,11 @@ interface Config {
   hotkeyId: string;
   mode: RecordingMode;
   widgetOpacity: number;
+  iaModel: IaModel;
+  iaStyle: IaStyle;
+  iaLanguage: IaLanguage;
+  // Prompts editados pelo usuario; chave ausente = usa o prompt padrao do estilo
+  iaPromptOverrides: Partial<Record<IaStyle, string>>;
 }
 
 const DEFAULTS: Config = {
@@ -21,7 +55,11 @@ const DEFAULTS: Config = {
   soundEnabled: true,
   hotkeyId: "ctrl+win",
   mode: "radiologia",
-  widgetOpacity: 0.78
+  widgetOpacity: 0.78,
+  iaModel: "lite",
+  iaStyle: "fiel",
+  iaLanguage: "auto",
+  iaPromptOverrides: {}
 };
 
 function getConfigPath(): string {
@@ -91,12 +129,53 @@ export function saveHotkeyId(id: string): void {
 }
 
 export function getMode(): RecordingMode {
-  const m = readConfig().mode;
-  return m === "geral" ? "geral" : "radiologia";
+  return normalizeMode(readConfig().mode);
 }
 
 export function saveMode(mode: RecordingMode): void {
-  writeConfig({ mode: mode === "geral" ? "geral" : "radiologia" });
+  writeConfig({ mode: normalizeMode(mode) });
+}
+
+export function getIaModel(): IaModel {
+  return normalizeIaModel(readConfig().iaModel);
+}
+
+export function saveIaModel(model: IaModel): void {
+  writeConfig({ iaModel: normalizeIaModel(model) });
+}
+
+export function getIaStyle(): IaStyle {
+  return normalizeIaStyle(readConfig().iaStyle);
+}
+
+export function saveIaStyle(style: IaStyle): void {
+  writeConfig({ iaStyle: normalizeIaStyle(style) });
+}
+
+export function getIaLanguage(): IaLanguage {
+  return normalizeIaLanguage(readConfig().iaLanguage);
+}
+
+export function saveIaLanguage(language: IaLanguage): void {
+  writeConfig({ iaLanguage: normalizeIaLanguage(language) });
+}
+
+export function getIaPromptOverride(style: IaStyle): string {
+  const overrides = readConfig().iaPromptOverrides;
+  const text = overrides?.[normalizeIaStyle(style)];
+  return typeof text === "string" ? text : "";
+}
+
+/** Texto vazio remove o override (volta ao prompt padrao do estilo). */
+export function saveIaPromptOverride(style: IaStyle, text: string): void {
+  const key = normalizeIaStyle(style);
+  const overrides = { ...(readConfig().iaPromptOverrides ?? {}) };
+  if (text.trim()) {
+    overrides[key] = text;
+  } else {
+    delete overrides[key];
+  }
+  writeConfig({ iaPromptOverrides: overrides });
 }
 
 export function getWidgetOpacity(): number {

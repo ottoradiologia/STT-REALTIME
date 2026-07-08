@@ -32,8 +32,8 @@ type SettingsPanelProps = {
   onDeviceChange: (deviceId: string) => void;
   soundEnabled: boolean;
   onSoundToggle: (enabled: boolean) => void;
-  mode: "radiologia" | "geral";
-  onModeChange: (mode: "radiologia" | "geral") => void;
+  mode: "radiologia" | "geral" | "ia";
+  onModeChange: (mode: "radiologia" | "geral" | "ia") => void;
   widgetOpacity: number;
   onOpacityChange: (value: number) => void;
   onClose: () => void;
@@ -87,13 +87,23 @@ function HotkeyTestReport({ result, onOpenLog }: { result: HotkeyTestResult; onO
   );
 }
 
+type IaStyle = "fiel" | "mensagem" | "solicitacao" | "profissional" | "personalizado";
+type IaLanguage = "auto" | "pt" | "en" | "es";
+
 export function SettingsPanel({ selectedDeviceId, onDeviceChange, soundEnabled, onSoundToggle, mode, onModeChange, widgetOpacity, onOpacityChange, onClose }: SettingsPanelProps) {
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [hotkeyOptions, setHotkeyOptions] = useState<HotkeyOption[]>([]);
   const [activeHotkey, setActiveHotkey] = useState("");
   const [autoLaunch, setAutoLaunch] = useState(false);
+  const [iaModel, setIaModel] = useState<"lite" | "pro">("lite");
+  const [iaStyle, setIaStyle] = useState<IaStyle>("fiel");
+  const [iaLanguage, setIaLanguage] = useState<IaLanguage>("auto");
   const [loading, setLoading] = useState(true);
   const [hotkeyTest, setHotkeyTest] = useState<HotkeyTestState>({ kind: "idle" });
+  const [promptEditorOpen, setPromptEditorOpen] = useState(false);
+  const [promptDraft, setPromptDraft] = useState("");
+  const [promptIsCustomized, setPromptIsCustomized] = useState(false);
+  const [promptSavedFlash, setPromptSavedFlash] = useState(false);
 
   useEffect(() => {
     async function load() {
@@ -112,14 +122,20 @@ export function SettingsPanel({ selectedDeviceId, onDeviceChange, soundEnabled, 
         }));
       setDevices(audioInputs);
 
-      const [al, hkOpts, hkId] = await Promise.all([
+      const [al, hkOpts, hkId, iaM, iaS, iaL] = await Promise.all([
         window.widgetBridge.getAutoLaunch(),
         window.widgetBridge.getHotkeyOptions(),
-        window.widgetBridge.getHotkey()
+        window.widgetBridge.getHotkey(),
+        window.widgetBridge.getIaModel(),
+        window.widgetBridge.getIaStyle(),
+        window.widgetBridge.getIaLanguage()
       ]);
       setAutoLaunch(al);
       setHotkeyOptions(hkOpts);
       setActiveHotkey(hkId);
+      setIaModel(iaM);
+      setIaStyle(iaS);
+      setIaLanguage(iaL);
       setLoading(false);
     }
     load();
@@ -130,6 +146,51 @@ export function SettingsPanel({ selectedDeviceId, onDeviceChange, soundEnabled, 
     onDeviceChange(id);
     window.widgetBridge.saveSelectedAudioDeviceId(id);
   }, [onDeviceChange]);
+
+  const handleIaModelChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    const m = e.target.value as "lite" | "pro";
+    setIaModel(m);
+    window.widgetBridge.setIaModel(m);
+  }, []);
+
+  const handleIaStyleChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    const s = e.target.value as IaStyle;
+    setIaStyle(s);
+    window.widgetBridge.setIaStyle(s);
+  }, []);
+
+  const handleIaLanguageChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    const l = e.target.value as IaLanguage;
+    setIaLanguage(l);
+    window.widgetBridge.setIaLanguage(l);
+  }, []);
+
+  // Carrega o prompt do estilo selecionado (efetivo + flag de modificado).
+  // Roda na montagem e a cada troca de estilo — descarta edicao nao salva.
+  useEffect(() => {
+    let cancelled = false;
+    window.widgetBridge.getIaPrompt(iaStyle).then((p) => {
+      if (cancelled) return;
+      setPromptDraft(p.text);
+      setPromptIsCustomized(p.isCustomized);
+    });
+    return () => { cancelled = true; };
+  }, [iaStyle]);
+
+  const handleSavePrompt = useCallback(async () => {
+    await window.widgetBridge.setIaPrompt(iaStyle, promptDraft);
+    const p = await window.widgetBridge.getIaPrompt(iaStyle);
+    setPromptDraft(p.text);
+    setPromptIsCustomized(p.isCustomized);
+    setPromptSavedFlash(true);
+    setTimeout(() => setPromptSavedFlash(false), 1500);
+  }, [iaStyle, promptDraft]);
+
+  const handleResetPrompt = useCallback(async () => {
+    const defaultText = await window.widgetBridge.resetIaPrompt(iaStyle);
+    setPromptDraft(defaultText);
+    setPromptIsCustomized(false);
+  }, [iaStyle]);
 
   const handleHotkeyChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
     const id = e.target.value;
@@ -179,12 +240,90 @@ export function SettingsPanel({ selectedDeviceId, onDeviceChange, soundEnabled, 
         <select
           className="settings-select"
           value={mode}
-          onChange={(e) => onModeChange(e.target.value as "radiologia" | "geral")}
+          onChange={(e) => onModeChange(e.target.value as "radiologia" | "geral" | "ia")}
         >
           <option value="radiologia">Radiologico</option>
           <option value="geral">Geral (pontuacao automatica)</option>
+          <option value="ia">IA (Gemini) - texto limpo</option>
         </select>
       </div>
+
+      {mode === "ia" && (
+        <>
+          <div className="settings-row">
+            <label className="settings-label">Modelo IA</label>
+            <select
+              className="settings-select"
+              value={iaModel}
+              onChange={handleIaModelChange}
+            >
+              <option value="lite">Rapido - Gemini 3.1 Flash Lite</option>
+              <option value="pro">Melhor - Gemini 3.5 Flash</option>
+            </select>
+          </div>
+
+          <div className="settings-row">
+            <label className="settings-label">Estilo do texto</label>
+            <select
+              className="settings-select"
+              value={iaStyle}
+              onChange={handleIaStyleChange}
+            >
+              <option value="fiel">Fiel (so limpa)</option>
+              <option value="mensagem">Mensagem (WhatsApp)</option>
+              <option value="solicitacao">Solicitacao / pedido</option>
+              <option value="profissional">Profissional (formal)</option>
+              <option value="personalizado">Personalizado (editavel)</option>
+            </select>
+            <div className="prompt-toggle-row">
+              <button
+                className="btn-test-hotkey"
+                onClick={() => setPromptEditorOpen(o => !o)}
+              >
+                {promptEditorOpen ? "Fechar editor" : "Editar prompt"}
+              </button>
+              {promptIsCustomized && <span className="prompt-modified-badge">modificado</span>}
+            </div>
+            {promptEditorOpen && (
+              <div className="prompt-editor">
+                <textarea
+                  className="prompt-textarea"
+                  value={promptDraft}
+                  onChange={(e) => setPromptDraft(e.target.value)}
+                  spellCheck={false}
+                  rows={10}
+                />
+                <div className="prompt-editor-actions">
+                  <button className="btn-prompt-save" onClick={handleSavePrompt}>
+                    {promptSavedFlash ? "Salvo!" : "Salvar"}
+                  </button>
+                  <button className="btn-test-hotkey" onClick={handleResetPrompt}>
+                    Restaurar padrao
+                  </button>
+                </div>
+                <div className="prompt-editor-hint">
+                  O prompt vale para o estilo selecionado acima. Regras de idioma e de
+                  obediencia a comandos ditados sao adicionadas automaticamente no final.
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="settings-row">
+            <label className="settings-label">Idioma de saida</label>
+            <select
+              className="settings-select"
+              value={iaLanguage}
+              onChange={handleIaLanguageChange}
+            >
+              <option value="auto">Automatico (idioma falado)</option>
+              <option value="pt">Portugues (Brasil)</option>
+              <option value="en">Ingles</option>
+              <option value="es">Espanhol</option>
+            </select>
+          </div>
+        </>
+      )}
 
       <div className="settings-row">
         <label className="settings-label">Microfone</label>

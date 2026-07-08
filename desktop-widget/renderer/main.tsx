@@ -8,6 +8,7 @@ declare global {
     widgetBridge: {
       onStartRecording: (cb: () => void) => void;
       onStopAndPaste: (cb: () => void) => void;
+      onCancelRecording: (cb: () => void) => void;
       sendFinalText: (text: string) => void;
       copyText: (text: string) => void;
       getApiServerPort: () => Promise<number>;
@@ -34,8 +35,18 @@ declare global {
       getSoundEnabled: () => Promise<boolean>;
       setSoundEnabled: (enabled: boolean) => Promise<void>;
       closeApp: () => void;
-      getMode: () => Promise<"radiologia" | "geral">;
-      setMode: (mode: "radiologia" | "geral") => Promise<void>;
+      getMode: () => Promise<"radiologia" | "geral" | "ia">;
+      setMode: (mode: "radiologia" | "geral" | "ia") => Promise<void>;
+      transcribeAudio: (base64Wav: string) => Promise<{ text?: string; error?: string }>;
+      getIaModel: () => Promise<"lite" | "pro">;
+      setIaModel: (model: "lite" | "pro") => Promise<void>;
+      getIaStyle: () => Promise<"fiel" | "mensagem" | "solicitacao" | "profissional" | "personalizado">;
+      setIaStyle: (style: "fiel" | "mensagem" | "solicitacao" | "profissional" | "personalizado") => Promise<void>;
+      getIaLanguage: () => Promise<"auto" | "pt" | "en" | "es">;
+      setIaLanguage: (language: "auto" | "pt" | "en" | "es") => Promise<void>;
+      getIaPrompt: (style: string) => Promise<{ text: string; defaultText: string; isCustomized: boolean }>;
+      setIaPrompt: (style: string, text: string) => Promise<void>;
+      resetIaPrompt: (style: string) => Promise<string>;
       getWidgetOpacity: () => Promise<number>;
       setWidgetOpacity: (value: number) => Promise<void>;
     };
