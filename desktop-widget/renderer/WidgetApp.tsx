@@ -3,6 +3,7 @@ import { MicrophoneSource } from "@soniox/client";
 import { useRadiologyRecording, type RadiologyTranscriptSnapshot } from "@soniox-lab/index";
 import { finalizeMedicalDictationPtBr } from "@soniox-lab/punctuation";
 import { useAudioWaveform } from "./useAudioWaveform";
+import { useGeminiRecording } from "./useGeminiRecording";
 import { SettingsPanel } from "./SettingsPanel";
 import logoUrl from "./assets/logo.png";
 import beepUrl from "./assets/beep.mp3";
@@ -19,14 +20,20 @@ export function WidgetApp() {
   const [audioDeviceId, setAudioDeviceId] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
-  const [mode, setMode] = useState<"radiologia" | "geral">("radiologia");
+  const [mode, setMode] = useState<"radiologia" | "geral" | "ia">("radiologia");
   const [widgetOpacity, setWidgetOpacity] = useState(0.78);
+  const [iaText, setIaText] = useState("");
+  const [iaError, setIaError] = useState("");
   const snapshotRef = useRef<RadiologyTranscriptSnapshot | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const recordingRef = useRef<ReturnType<typeof useRadiologyRecording> | null>(null);
+  const geminiRef = useRef<ReturnType<typeof useGeminiRecording> | null>(null);
   const baselineTextRef = useRef("");
+  const iaTextRef = useRef("");
   const soundEnabledRef = useRef(true);
-  const modeRef = useRef<"radiologia" | "geral">("radiologia");
+  const modeRef = useRef<"radiologia" | "geral" | "ia">("radiologia");
+
+  iaTextRef.current = iaText;
 
   // Play beep sound (high pitch = start, low pitch = stop)
   const playBeep = useCallback((type: "start" | "stop") => {
@@ -87,13 +94,26 @@ export function WidgetApp() {
     onSnapshot: handleSnapshot,
     onError: (msg) => console.error("STT:", msg),
     source: micSource,
-    mode
+    // No modo IA o Soniox fica ocioso; passamos um modo valido qualquer.
+    mode: mode === "ia" ? "geral" : mode
   });
 
   recordingRef.current = recording;
 
-  const isRecording = recording.state === "recording";
-  const isConnecting = startRequested && !isRecording;
+  const gemini = useGeminiRecording({
+    deviceId: audioDeviceId || undefined,
+    onError: (msg) => {
+      setIaError(msg);
+      console.error("Gemini:", msg);
+    }
+  });
+
+  geminiRef.current = gemini;
+
+  const isIaMode = mode === "ia";
+  const isRecording = isIaMode ? gemini.state === "recording" : recording.state === "recording";
+  const isProcessingIa = isIaMode && gemini.state === "processing";
+  const isConnecting = !isIaMode && startRequested && !isRecording;
   const bars = useAudioWaveform(isRecording, audioDeviceId || undefined);
 
   useEffect(() => {
@@ -103,22 +123,55 @@ export function WidgetApp() {
     }
   }, [isRecording]);
 
-  const finalText = snapshot?.finalTextMedical ?? "";
-  const partialText = snapshot?.partialTextMedical ?? "";
-  const displayText = snapshot?.textMedical ?? "";
+  const finalText = isIaMode ? iaText : (snapshot?.finalTextMedical ?? "");
+  const partialText = isIaMode ? "" : (snapshot?.partialTextMedical ?? "");
+  const displayText = isIaMode ? iaText : (snapshot?.textMedical ?? "");
   const hasText = !!displayText;
 
-  // Auto-resize
-  useEffect(() => {
-    if (containerRef.current) {
-      window.widgetBridge.resize(containerRef.current.scrollHeight + 2);
-    }
-  }, [finalText, partialText, isRecording, isConnecting, needsSetup, showSettings]);
+  // Auto-resize: observa o tamanho real do conteudo via ResizeObserver.
+  // Cobre tambem mudancas internas do SettingsPanel (carregamento async,
+  // linhas do modo IA, aviso de conflito e relatorio do teste de atalho),
+  // que nao passam pelo estado deste componente.
+  const containerRef = useCallback((el: HTMLDivElement | null) => {
+    resizeObserverRef.current?.disconnect();
+    resizeObserverRef.current = null;
+    if (!el) return;
+    const requestResize = () => {
+      window.widgetBridge.resize(el.scrollHeight + 2);
+    };
+    resizeObserverRef.current = new ResizeObserver(requestResize);
+    resizeObserverRef.current.observe(el);
+    requestResize();
+  }, []);
 
   // Manual toggle
   const handleToggleRec = useCallback(() => {
     setCopied(false);
     setShowSettings(false);
+
+    // Modo IA (Gemini): grava local -> processa -> mostra texto limpo
+    if (modeRef.current === "ia") {
+      const g = geminiRef.current;
+      if (!g) return;
+      if (g.state === "recording") {
+        setStartRequested(false);
+        playBeep("stop");
+        g.stopAndProcess().then((text) => {
+          if (text) setIaText(text);
+        });
+      } else if (g.state === "idle") {
+        setIaText("");
+        setIaError("");
+        setStartRequested(true);
+        playBeep("start");
+        g.start().catch((e) => {
+          setStartRequested(false);
+          setIaError(e instanceof Error ? e.message : "Erro ao acessar o microfone");
+        });
+      }
+      return;
+    }
+
     const rec = recordingRef.current;
     if (!rec) return;
     if (rec.state === "recording" || rec.state === "paused") {
@@ -136,10 +189,15 @@ export function WidgetApp() {
 
   // Copy
   const handleCopy = useCallback(() => {
-    const fullRaw = snapshotRef.current?.finalTextRaw ?? "";
-    const baseline = baselineTextRef.current;
-    const newRaw = fullRaw.startsWith(baseline) ? fullRaw.slice(baseline.length).trim() : fullRaw;
-    const text = modeRef.current === "geral" ? newRaw : finalizeMedicalDictationPtBr(newRaw);
+    let text: string;
+    if (modeRef.current === "ia") {
+      text = iaTextRef.current;
+    } else {
+      const fullRaw = snapshotRef.current?.finalTextRaw ?? "";
+      const baseline = baselineTextRef.current;
+      const newRaw = fullRaw.startsWith(baseline) ? fullRaw.slice(baseline.length).trim() : fullRaw;
+      text = modeRef.current === "geral" ? newRaw : finalizeMedicalDictationPtBr(newRaw);
+    }
     if (text) {
       window.widgetBridge.copyText(text);
       setCopied(true);
@@ -152,8 +210,20 @@ export function WidgetApp() {
     setSnapshot(null);
     snapshotRef.current = null;
     baselineTextRef.current = "";
+    setIaText("");
+    setIaError("");
     setCopied(false);
   }, []);
+
+  // Descarta a gravacao do modo IA SEM enviar ao Gemini (botao lixeira).
+  const handleDiscard = useCallback(() => {
+    geminiRef.current?.cancel();
+    setStartRequested(false);
+    setIaText("");
+    setIaError("");
+    setCopied(false);
+    playBeep("stop");
+  }, [playBeep]);
 
   // Sound toggle from settings
   const handleSoundToggle = useCallback((enabled: boolean) => {
@@ -169,11 +239,15 @@ export function WidgetApp() {
   }, []);
 
   // Mode change from settings
-  const handleModeChange = useCallback((nextMode: "radiologia" | "geral") => {
+  const handleModeChange = useCallback((nextMode: "radiologia" | "geral" | "ia") => {
     if (recordingRef.current?.state === "recording") {
       recordingRef.current.stop();
-      setStartRequested(false);
     }
+    geminiRef.current?.cancel();
+    setStartRequested(false);
+    setSnapshot(null);
+    setIaText("");
+    setIaError("");
     setMode(nextMode);
     modeRef.current = nextMode;
     window.widgetBridge.setMode(nextMode);
@@ -186,6 +260,7 @@ export function WidgetApp() {
       recordingRef.current.stop();
       setStartRequested(false);
     }
+    geminiRef.current?.cancel();
     setAudioDeviceId(deviceId);
   }, []);
 
@@ -217,6 +292,20 @@ export function WidgetApp() {
     bridge.onStartRecording(() => {
       if (needsSetupRef.current) return;
       setCopied(false);
+      setShowSettings(false);
+      if (modeRef.current === "ia") {
+        // Ignora se ainda gravando ou processando (o main nao rastreia o "processing").
+        if (geminiRef.current?.state !== "idle") return;
+        setIaText("");
+        setIaError("");
+        setStartRequested(true);
+        playBeep("start");
+        geminiRef.current?.start().catch((e) => {
+          setStartRequested(false);
+          setIaError(e instanceof Error ? e.message : "Erro ao acessar o microfone");
+        });
+        return;
+      }
       baselineTextRef.current = snapshotRef.current?.finalTextRaw ?? "";
       setSnapshot(null);
       setStartRequested(true);
@@ -224,9 +313,32 @@ export function WidgetApp() {
       recordingRef.current?.start();
     });
 
+    // Janela escondida pelo main (ex.: Alt+F4 interceptado): para tudo SEM colar
+    bridge.onCancelRecording(() => {
+      setStartRequested(false);
+      recordingRef.current?.stop();
+      geminiRef.current?.cancel();
+    });
+
     bridge.onStopAndPaste(() => {
       setStartRequested(false);
       playBeep("stop");
+
+      // Modo IA: para a captura, processa no Gemini e cola o texto limpo.
+      if (modeRef.current === "ia") {
+        const g = geminiRef.current;
+        if (g && g.state === "recording") {
+          g.stopAndProcess().then((text) => {
+            if (text) {
+              setIaText(text);
+              bridge.sendFinalText(text);
+            }
+            // Se vazio (erro/silencio), o widget continua visivel mostrando o erro.
+          });
+        }
+        return;
+      }
+
       const rec = recordingRef.current;
       if (rec && (rec.state === "recording" || rec.state === "paused")) {
         rec.stop();
@@ -272,6 +384,7 @@ export function WidgetApp() {
         }
         setStartRequested(false);
         recordingRef.current?.stop();
+        geminiRef.current?.cancel();
         window.widgetBridge.hideWidget();
       }
     }
@@ -279,7 +392,7 @@ export function WidgetApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [showSettings]);
 
-  const dotClass = isRecording ? "active" : isConnecting ? "connecting" : "";
+  const dotClass = isRecording ? "active" : (isConnecting || isProcessingIa) ? "connecting" : "";
   const showWelcome = !isRecording && !isConnecting && !hasText && !hasEverRecorded && !needsSetup && !showSettings;
 
   // Loading state
@@ -328,7 +441,7 @@ export function WidgetApp() {
           <div className="welcome-steps">
             <div className="welcome-step">
               <span className="step-key">Ctrl+Win</span>
-              <span className="step-desc">Segure para gravar, solte para colar</span>
+              <span className="step-desc">Aperte para gravar; aperte de novo para parar e colar</span>
             </div>
             <div className="welcome-step">
               <span className="step-key">Gravar</span>
@@ -353,7 +466,7 @@ export function WidgetApp() {
 
         <div className={`rec-dot ${dotClass}`}>
           {isRecording && <span className="rec-pulse" />}
-          {isConnecting && <span className="rec-spin" />}
+          {(isConnecting || isProcessingIa) && <span className="rec-spin" />}
         </div>
 
         <div className="wave">
@@ -366,14 +479,17 @@ export function WidgetApp() {
         </div>
 
         {isConnecting && <span className="status-label connecting-label">Conectando...</span>}
+        {isProcessingIa && <span className="status-label connecting-label">Processando IA...</span>}
         {isRecording && !hasText && <span className="status-label ready-label">Fale agora</span>}
 
         <button
-          className={`btn ${isRecording ? "btn-stop" : isConnecting ? "btn-connecting" : "btn-rec"}`}
+          className={`btn ${isRecording ? "btn-stop" : (isConnecting || isProcessingIa) ? "btn-connecting" : "btn-rec"}`}
           onClick={handleToggleRec}
-          disabled={isConnecting}
+          disabled={isConnecting || isProcessingIa}
         >
-          {isConnecting ? (
+          {isProcessingIa ? (
+            "Processando..."
+          ) : isConnecting ? (
             "Conectando..."
           ) : isRecording ? (
             <>
@@ -392,6 +508,16 @@ export function WidgetApp() {
             </>
           )}
         </button>
+
+        {isIaMode && isRecording && (
+          <button className="btn btn-discard" onClick={handleDiscard} title="Descartar gravacao (nao processar)">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 6h18" />
+              <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+            </svg>
+          </button>
+        )}
 
         {hasText && !isRecording && (
           <button className="btn btn-clear" onClick={handleClear} title="Limpar texto">
@@ -460,6 +586,10 @@ export function WidgetApp() {
           <span className="t-final">{finalText}</span>
           {partialText && <span className="t-partial"> {partialText}</span>}
         </div>
+      )}
+
+      {iaError && !isRecording && !isProcessingIa && (
+        <div className="ia-error">{iaError}</div>
       )}
     </div>
   );

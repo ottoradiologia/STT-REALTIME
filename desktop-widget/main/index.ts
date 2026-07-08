@@ -3,8 +3,9 @@ import path from "node:path";
 import fs from "node:fs";
 import { uIOhook, UiohookKey } from "uiohook-napi";
 import { startApiServer } from "./api-server";
+import { transcribeWithGemini, getDefaultIaPrompt, getEffectiveIaPrompt } from "./gemini-transcribe";
 import { saveForegroundWindow, injectText, initWin32, getForegroundHwndId } from "./text-injection";
-import { saveApiKey, getSelectedAudioDeviceId, saveSelectedAudioDeviceId, getAutoLaunch, saveAutoLaunch, getSoundEnabled, saveSoundEnabled, getHotkeyId, saveHotkeyId, getMode, saveMode, getWidgetOpacity, saveWidgetOpacity, type RecordingMode } from "./config";
+import { saveApiKey, getSelectedAudioDeviceId, saveSelectedAudioDeviceId, getAutoLaunch, saveAutoLaunch, getSoundEnabled, saveSoundEnabled, getHotkeyId, saveHotkeyId, getMode, saveMode, getWidgetOpacity, saveWidgetOpacity, getIaModel, saveIaModel, getIaStyle, saveIaStyle, getIaLanguage, saveIaLanguage, getIaPromptOverride, saveIaPromptOverride, type RecordingMode, type IaModel, type IaStyle, type IaLanguage } from "./config";
 import { logger } from "./logger";
 
 // Catch unhandled errors so they end up in the log file
@@ -26,6 +27,7 @@ let isRecording = false;
 let lastToggleTime = 0;
 let keyboardHookStarted = false;
 let keyboardHookError: string | null = null;
+let isQuitting = false;
 
 // Settings
 let alwaysOnTop = true;
@@ -34,7 +36,8 @@ let activeHotkeyId = getHotkeyId() || "ctrl+win";
 
 const WIN_W = 480;
 const WIN_H_MIN = 52;
-const WIN_H_MAX = 360;
+// Precisa comportar o painel de configuracoes completo (modo IA + teste de atalho)
+const WIN_H_MAX = 660;
 const TOGGLE_COOLDOWN_MS = 600; // prevent rapid start/stop
 
 // ---- Hotkey definitions ----
@@ -151,6 +154,45 @@ function mainWindowIfAlive(): BrowserWindow | null {
   return null;
 }
 
+/**
+ * Garante que a janela principal exista, recriando se foi destruida.
+ * Antes, janela destruida deixava atalho/tray/segunda-instancia mortos em silencio.
+ */
+function ensureMainWindow(): BrowserWindow | null {
+  let win = mainWindowIfAlive();
+  if (!win) {
+    logger.warn("Janela principal ausente/destruida; recriando");
+    createWindow();
+    win = mainWindowIfAlive();
+  }
+  return win;
+}
+
+/** Reposiciona a janela para dentro da area de trabalho (recupera janela fora da tela). */
+function clampWindowToWorkArea(win: BrowserWindow): void {
+  const b = win.getBounds();
+  const wa = screen.getDisplayMatching(b).workArea;
+  const x = Math.min(Math.max(b.x, wa.x), Math.max(wa.x, wa.x + wa.width - b.width));
+  const y = Math.min(Math.max(b.y, wa.y), Math.max(wa.y, wa.y + wa.height - b.height));
+  if (x !== b.x || y !== b.y) {
+    logger.info(`Janela fora da area visivel; movendo de (${b.x},${b.y}) para (${x},${y})`);
+    win.setPosition(x, y);
+  }
+}
+
+/** Envia IPC so depois do renderer carregar (necessario quando a janela acabou de ser recriada). */
+function sendWhenLoaded(win: BrowserWindow, channel: string): void {
+  const wc = win.webContents;
+  if (wc.isLoading()) {
+    wc.once("did-finish-load", () => {
+      // Pequena folga para os listeners do React registrarem apos o load
+      setTimeout(() => { if (!wc.isDestroyed()) wc.send(channel); }, 200);
+    });
+  } else {
+    wc.send(channel);
+  }
+}
+
 // ---- Window ----
 
 function createWindow(): void {
@@ -178,6 +220,19 @@ function createWindow(): void {
 
   mainWindow.setAlwaysOnTop(true, "floating");
 
+  // App de bandeja: fechar a janela (Alt+F4, barra de tarefas) apenas esconde.
+  // Antes, a janela era destruida e o atalho global parava de funcionar em silencio.
+  mainWindow.on("close", (e) => {
+    if (isQuitting) return;
+    e.preventDefault();
+    const win = mainWindowIfAlive();
+    if (!win) return;
+    logger.info("Fechamento da janela interceptado; escondendo (app continua na bandeja)");
+    win.webContents.send("widget:cancel-recording");
+    win.hide();
+    isRecording = false;
+  });
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -198,23 +253,32 @@ function createWindow(): void {
 // ---- Recording control ----
 
 function startRecording(): void {
-  const win = mainWindowIfAlive();
-  if (isRecording || !win) return;
+  if (isRecording) return;
 
   const now = Date.now();
-  if (now - lastToggleTime < TOGGLE_COOLDOWN_MS) return;
-  lastToggleTime = now;
+  if (now - lastToggleTime < TOGGLE_COOLDOWN_MS) {
+    logger.info("startRecording ignorado (cooldown)");
+    return;
+  }
 
+  // Captura a janela de destino do paste ANTES de mostrar/recriar o widget
   saveForegroundWindow();
 
+  const win = ensureMainWindow();
+  if (!win) {
+    logger.error("startRecording: janela indisponivel mesmo apos recriar");
+    return;
+  }
+
+  lastToggleTime = now;
   isRecording = true;
   win.setSize(WIN_W, WIN_H_MIN);
+  clampWindowToWorkArea(win);
   win.show();
   win.moveTop();
   win.focus();
-  const bounds = win.getBounds();
-  console.log(`Recording started — visible:${win.isVisible()} bounds:${JSON.stringify(bounds)}`);
-  win.webContents.send("widget:start-recording");
+  logger.info(`Recording started — visible:${win.isVisible()} bounds:${JSON.stringify(win.getBounds())}`);
+  sendWhenLoaded(win, "widget:start-recording");
 }
 
 function stopRecording(): void {
@@ -231,6 +295,12 @@ function stopRecording(): void {
 }
 
 function toggleRecording(): void {
+  // Cooldown no toggle inteiro (start E stop): auto-repeat ou toque duplo
+  // rapido nao pode mais parar a gravacao logo apos iniciar
+  if (Date.now() - lastToggleTime < TOGGLE_COOLDOWN_MS) {
+    logger.info("Toggle ignorado (cooldown)");
+    return;
+  }
   if (isRecording) {
     stopRecording();
   } else {
@@ -275,6 +345,26 @@ function hotkeyAnyKeyReleased(hk: HotkeyDef): boolean {
   return hk.keys.some(k => !keySatisfied(k, pressedKeys));
 }
 
+/** A tecla fisica pressionada corresponde a uma tecla do atalho (aceita Ctrl/Shift/Alt/Win direito)? */
+function keyMatchesHotkeyKey(hotkeyKey: number, keycode: number): boolean {
+  switch (hotkeyKey) {
+    case UiohookKey.Ctrl:
+      return keycode === UiohookKey.Ctrl || keycode === UiohookKey.CtrlRight;
+    case UiohookKey.Shift:
+      return keycode === UiohookKey.Shift || keycode === UiohookKey.ShiftRight;
+    case UiohookKey.Alt:
+      return keycode === UiohookKey.Alt || keycode === UiohookKey.AltRight;
+    case UiohookKey.Meta:
+      return keycode === UiohookKey.Meta || keycode === UiohookKey.MetaRight;
+    default:
+      return keycode === hotkeyKey;
+  }
+}
+
+function hotkeyIncludesKey(hk: HotkeyDef, keycode: number): boolean {
+  return hk.keys.some(k => keyMatchesHotkeyKey(k, keycode));
+}
+
 function setupKeyboardHook(): void {
   // Verify the native module is loadable BEFORE registering listeners.
   // On some user machines (antivirus/permissions/corrupted .node) this can throw.
@@ -285,9 +375,15 @@ function setupKeyboardHook(): void {
   }
 
   uIOhook.on("keydown", (e) => {
+    const wasAlreadyPressed = pressedKeys.has(e.keycode);
     pressedKeys.add(e.keycode);
 
     const hk = getActiveHotkey();
+    // Auto-repeat do Windows (tecla segurada) NAO re-dispara o atalho
+    if (wasAlreadyPressed) return;
+    // So dispara quando a tecla pressionada FAZ PARTE do atalho — evita disparo
+    // fantasma em combos do sistema (ex.: Ctrl+Win+seta para trocar de desktop)
+    if (!hotkeyIncludesKey(hk, e.keycode)) return;
     if (!hotkeySatisfied(hk)) return;
 
     // Test mode: capture detection but do NOT trigger recording.
@@ -401,7 +497,7 @@ function rebuildTrayMenu(): void {
 
   const contextMenu = Menu.buildFromTemplate([
     { label: "Gravar / Parar", click: toggleRecording },
-    { label: "Mostrar janela", click: () => { const w = mainWindowIfAlive(); if (w) { w.show(); w.focus(); } } },
+    { label: "Mostrar janela", click: () => { const w = ensureMainWindow(); if (w) { clampWindowToWorkArea(w); w.show(); w.focus(); } } },
     { type: "separator" },
     { label: hookStatusLabel, enabled: false },
     {
@@ -455,10 +551,17 @@ function createTray(): void {
 // ---- App lifecycle ----
 
 app.on("second-instance", () => {
-  const win = mainWindowIfAlive();
+  // Usuario abriu o exe de novo: traz a janela de volta, recriando se preciso
+  logger.info("second-instance: mostrando janela");
+  const win = ensureMainWindow();
   if (!win) return;
+  clampWindowToWorkArea(win);
   if (!win.isVisible()) win.show();
   win.focus();
+});
+
+app.on("before-quit", () => {
+  isQuitting = true;
 });
 
 app.whenReady().then(async () => {
@@ -495,10 +598,49 @@ app.whenReady().then(async () => {
 
   ipcMain.on("widget:close", () => hideWidget());
 
-  // Mode (radiologia / geral)
+  // Mode (radiologia / geral / ia)
   ipcMain.handle("widget:get-mode", () => getMode());
   ipcMain.handle("widget:set-mode", (_event, mode: RecordingMode) => {
     saveMode(mode);
+  });
+
+  // Modo IA — transcricao + limpeza via Gemini (OpenRouter)
+  ipcMain.handle("widget:transcribe-audio", async (_event, base64Wav: string) => {
+    return transcribeWithGemini(base64Wav);
+  });
+
+  // Modelo do modo IA (lite / pro)
+  ipcMain.handle("widget:get-ia-model", () => getIaModel());
+  ipcMain.handle("widget:set-ia-model", (_event, model: IaModel) => {
+    saveIaModel(model);
+  });
+
+  // Estilo de saida do modo IA (fiel / mensagem / solicitacao / profissional / personalizado)
+  ipcMain.handle("widget:get-ia-style", () => getIaStyle());
+  ipcMain.handle("widget:set-ia-style", (_event, style: IaStyle) => {
+    saveIaStyle(style);
+  });
+
+  // Idioma do texto final do modo IA
+  ipcMain.handle("widget:get-ia-language", () => getIaLanguage());
+  ipcMain.handle("widget:set-ia-language", (_event, language: IaLanguage) => {
+    saveIaLanguage(language);
+  });
+
+  // Editor de prompt: ler/salvar/restaurar o prompt de um estilo
+  ipcMain.handle("widget:get-ia-prompt", (_event, style: IaStyle) => ({
+    text: getEffectiveIaPrompt(style),
+    defaultText: getDefaultIaPrompt(style),
+    isCustomized: getIaPromptOverride(style).trim().length > 0
+  }));
+  ipcMain.handle("widget:set-ia-prompt", (_event, style: IaStyle, text: string) => {
+    // Salvar texto igual ao padrao = remover o override
+    const normalized = typeof text === "string" ? text : "";
+    saveIaPromptOverride(style, normalized.trim() === getDefaultIaPrompt(style).trim() ? "" : normalized);
+  });
+  ipcMain.handle("widget:reset-ia-prompt", (_event, style: IaStyle) => {
+    saveIaPromptOverride(style, "");
+    return getDefaultIaPrompt(style);
   });
 
   // Widget opacity
@@ -517,9 +659,14 @@ app.whenReady().then(async () => {
   ipcMain.on("widget:resize", (_event, height: number) => {
     const win = mainWindowIfAlive();
     if (!win) return;
-    const h = Math.max(WIN_H_MIN, Math.min(WIN_H_MAX, Math.round(height)));
-    const [w] = win.getSize();
-    win.setSize(w, h);
+    const bounds = win.getBounds();
+    const workArea = screen.getDisplayMatching(bounds).workArea;
+    const h = Math.max(WIN_H_MIN, Math.min(WIN_H_MAX, workArea.height - 16, Math.round(height)));
+    // Se a janela crescer alem da borda inferior da area de trabalho,
+    // sobe a posicao para manter todo o conteudo visivel
+    const maxY = workArea.y + workArea.height - h - 8;
+    const y = Math.min(bounds.y, Math.max(workArea.y + 8, maxY));
+    win.setBounds({ x: bounds.x, y, width: bounds.width, height: h });
   });
 
   // Audio device selection
